@@ -41,7 +41,7 @@ WHAT FLIGHT MODE DOES
 SAFETY BEHAVIOUR
   * q, SPACE or ESC in the window/page, or Ctrl+C: stop and land.
   * Higher than MAX_ALT_M, outside FENCE_RADIUS_M, heading wrong for too long,
-    camera stalled, position lost or battery low: stop and land.
+    camera stalled, position lost or battery low for 5 s: stop and land.
   * If the safety pilot changes flight mode on the RC, the script stops sending
     commands at once and leaves the drone to the pilot.
   * A stop is final: after an obstacle stop the drone does not move forward again.
@@ -87,7 +87,8 @@ HOLD_AFTER_STOP_S = 3.0      # hover after the stop, before landing (s)
 MAX_YAW_ERROR_DEG = 30.0     # heading off target by more than this ...
 YAW_ERROR_GRACE_S = 2.0      # ... for longer than this -> land
 MIN_BATTERY_PCT = 50.0       # refuse to arm below this (if a percentage is reported)
-LAND_BATTERY_PCT = 30.0      # land if it drops below this in the air
+LAND_BATTERY_PCT = 30.0      # land if it stays below this in the air ...
+LOW_BATTERY_HOLD_S = 5.0     # ... for this long (so a short voltage sag is ignored)
 REQUIRE_RC = True            # refuse to fly unless the RC transmitter is connected
 
 # ---- timing and safety plumbing (normally leave alone)
@@ -511,6 +512,8 @@ class Telem:
         self.armed = False
         self.health = None
         self.battery_pct: Optional[float] = None
+        self.battery_v: Optional[float] = None
+        self.battery_id: Optional[int] = None    # lowest id seen = main battery
         self.rc_ok = False
         self.heading_jumps: List[Tuple[float, float]] = []   # (time, jump deg)
 
@@ -563,6 +566,13 @@ class FcLink:
             t.mode = getattr(m, "name", str(m))
 
         def on_battery(b):
+            # PX4 numbers batteries from 0; ignore everything but the main one
+            bid = getattr(b, "id", 0)
+            if t.battery_id is not None and bid > t.battery_id:
+                return
+            t.battery_id = bid
+            v = getattr(b, "voltage_v", None)
+            t.battery_v = float(v) if v is not None and v > 0 else None   # NaN > 0 is False
             p = b.remaining_percent
             if p is None or (isinstance(p, float) and math.isnan(p)):
                 t.battery_pct = None
@@ -588,7 +598,8 @@ class FcLink:
             self._tasks.append(asyncio.create_task(self._watch(gen_fn, handler)))
 
     async def set_rates(self):
-        for name, hz in (("set_rate_position_velocity_ned", 20.0), ("set_rate_position", 10.0)):
+        for name, hz in (("set_rate_position_velocity_ned", 20.0), ("set_rate_position", 10.0),
+                         ("set_rate_battery", 2.0)):
             try:
                 await getattr(self.drone.telemetry, name)(hz)
             except Exception as e:
@@ -638,7 +649,7 @@ def make_perception(args, tag: str, depth_source=None) -> "Perception":
 class FlightLog:
     COLS = ["t", "phase", "mode", "armed", "in_air", "alt_m", "north_m", "east_m",
             "heading_deg", "yaw_target_deg", "from_home_m", "forward_m", "cam_age_s",
-            "cam_reason", "cam_nearest_m", "near_pct", "valid_pct", "battery_pct"]
+            "cam_reason", "cam_nearest_m", "near_pct", "valid_pct", "battery_pct", "battery_v"]
 
     def __init__(self, tag: str):
         self.path = log_path(tag, "csv")
@@ -679,6 +690,7 @@ class Flight:
         self.seen_offboard = False
         self.commanded_exit = False      # True once WE switch the mode (land)
         self._yaw_bad_since: Optional[float] = None
+        self._batt_low_since: Optional[float] = None
         self._cam_stale_since: Optional[float] = None
         self.result = ""
 
@@ -737,8 +749,24 @@ class Flight:
                 raise Abort("depth camera stalled")
         else:
             self._cam_stale_since = None
-        if t.battery_pct is not None and t.in_air and t.battery_pct < LAND_BATTERY_PCT:
-            raise Abort(f"battery {t.battery_pct:.0f}% below LAND_BATTERY_PCT")
+        self.check_battery(now)
+
+    def check_battery(self, now: float):
+        """Land only if the charge stays low for LOW_BATTERY_HOLD_S."""
+        t = self.fc.t
+        if t.battery_pct is None:
+            return                  # a missing reading does not restart the timer
+        if not t.in_air or t.battery_pct >= LAND_BATTERY_PCT:
+            if self._batt_low_since is not None:
+                log(f"Battery back to {t.battery_pct:.0f}%")
+            self._batt_low_since = None
+        elif self._batt_low_since is None:
+            self._batt_low_since = now
+            log(f"Battery {t.battery_pct:.0f}% is below LAND_BATTERY_PCT - landing if it "
+                f"stays there for {LOW_BATTERY_HOLD_S:.0f} s")
+        elif now - self._batt_low_since >= LOW_BATTERY_HOLD_S:
+            raise Abort(f"battery {t.battery_pct:.0f}% stayed below LAND_BATTERY_PCT "
+                        f"for {LOW_BATTERY_HOLD_S:.0f} s")
 
     # ---- phases
     async def preflight(self):
@@ -1035,7 +1063,8 @@ async def run_flight(args, drone=None, depth_source=None, confirmed=False) -> Fl
                      cam_nearest_m="" if not d or d.nearest_m is None else f"{d.nearest_m:.2f}",
                      near_pct=f"{d.near_frac * 100:.1f}" if d else "",
                      valid_pct=f"{d.valid_frac * 100:.0f}" if d else "",
-                     battery_pct="" if t.battery_pct is None else f"{t.battery_pct:.0f}")
+                     battery_pct="" if t.battery_pct is None else f"{t.battery_pct:.0f}",
+                     battery_v="" if t.battery_v is None else f"{t.battery_v:.2f}")
             ui.fc_text = fc.fc_text()
             await asyncio.sleep(0.1)
 
@@ -1127,7 +1156,11 @@ async def run_bench(args, depth_source=None):
                          cam_age_s=f"{min(snap.age_s, 99):.2f}", cam_reason=d.reason if d else "",
                          cam_nearest_m="" if not d or d.nearest_m is None else f"{d.nearest_m:.2f}",
                          near_pct=f"{d.near_frac * 100:.1f}" if d else "",
-                         valid_pct=f"{d.valid_frac * 100:.0f}" if d else "")
+                         valid_pct=f"{d.valid_frac * 100:.0f}" if d else "",
+                         battery_pct=("" if not t or t.battery_pct is None
+                                      else f"{t.battery_pct:.0f}"),
+                         battery_v=("" if not t or t.battery_v is None
+                                    else f"{t.battery_v:.2f}"))
             await asyncio.sleep(0.03)
     finally:
         ui.closed = True
